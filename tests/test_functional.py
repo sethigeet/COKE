@@ -51,3 +51,41 @@ class Functional(unittest.TestCase):
             Config(storage="streaming", retain=True)
         with self.assertRaises(ValueError):
             scaled_dot_product_attention(t, t, t, cache=object(), attn_mask=t)
+
+    def test_pipeline_crosses_layer_boundary(self):
+        # Five groups, including a short tail, shifts the next layer's slot zero.
+        prefix = Prefix([torch.full((2, 18, 1, 4), float(i)) for i in range(3)])
+        for buffers in (1, 2, 3, 8):
+            request = Request(
+                prefix,
+                Config(
+                    group_tokens=4,
+                    storage="streaming",
+                    staging_buffers=buffers,
+                    prefetch_policy="group_pipeline",
+                ),
+            )
+            w = request.workspace
+            for layer in range(3):
+                w.start(layer)
+                for i, group in enumerate(w.groups):
+                    actual = w.take(layer, i)
+                    torch.testing.assert_close(actual, prefix.layers[layer][:, group])
+                    w.release(layer, i)
+                    self.assertLessEqual(len(w.pending), min(5, buffers))
+                    if layer < 2 and i == 5 - min(5, buffers):
+                        self.assertIn((layer + 1, 0), w.pending)
+            self.assertFalse(w.pending)
+
+    def test_policy_guards(self):
+        for kwargs in (
+            {"prefetch_policy": "invalid"},
+            {"prefetch_policy": "group_pipeline"},
+            {
+                "prefetch_policy": "group_pipeline",
+                "storage": "streaming",
+                "prefetch": True,
+            },
+        ):
+            with self.assertRaises(ValueError):
+                Config(**kwargs)

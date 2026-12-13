@@ -29,8 +29,22 @@ class Config:
     staging_buffers: int = 2
     prefetch: bool = False
     retain: bool = False
+    prefetch_policy: str = "none"
+
+    @property
+    def policy(self):
+        # Preserve prefetch=True for callers of the original adapter.
+        return "layer" if self.prefetch else self.prefetch_policy
 
     def __post_init__(self):
+        if self.prefetch_policy not in ("none", "layer", "group_pipeline"):
+            raise ValueError("Unknown prefetch policy")
+        if self.prefetch_policy == "group_pipeline" and (
+            self.prefetch or self.storage != "streaming"
+        ):
+            raise ValueError(
+                "group_pipeline requires streaming and replaces prefetch=True"
+            )
         if self.strategy != "native" and self.strategy not in _STRATEGIES:
             raise ValueError(f"Unknown strategy: {self.strategy}")
         if self.group_tokens < 1 or self.staging_buffers < 1:
@@ -64,10 +78,10 @@ def restore(q, kv, workspace, layer, scale):
 @register_strategy("split_serial")
 @register_strategy("split_overlap")
 def split(q, kv, workspace, layer, scale):
-    count = workspace.start(layer)
+    workspace.start(layer)
     serial = workspace.config.strategy == "split_serial"
     if serial:
-        ready = [workspace.take(layer, i) for i in range(count)]
+        ready = [workspace.take(layer, i) for i in range(len(workspace.groups))]
     with workspace.interval("attention"):
         out, lse = attention(q, kv, causal=True, return_lse=True, scale=scale)
     for i in range(len(workspace.groups)):
@@ -76,9 +90,11 @@ def split(q, kv, workspace, layer, scale):
             part, part_lse = attention(
                 q, group, causal=False, return_lse=True, scale=scale
             )
+        # The partial state owns its output. Its KV slot is already free
+        # on the compute stream, even while the merge is running.
+        workspace.release(layer, i)
+        with workspace.interval("attention"):
             merge(out, lse, part, part_lse)
-        if i + count < len(workspace.groups):
-            workspace.enqueue(layer, i + count)
     workspace.finish(layer)
     return out
 

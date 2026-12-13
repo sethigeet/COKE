@@ -83,6 +83,12 @@ class Adapter:
         previous = self.config
         if strategy != "split_overlap":
             kwargs.setdefault("storage", "full")
+            if previous.policy == "group_pipeline":
+                kwargs.setdefault("prefetch_policy", "none")
+        if "prefetch" in kwargs:
+            kwargs.setdefault("prefetch_policy", "none")
+        if "prefetch_policy" in kwargs:
+            kwargs.setdefault("prefetch", False)
         self.config = replace(previous, strategy=strategy, **kwargs)
         try:
             yield self

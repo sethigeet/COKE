@@ -41,12 +41,21 @@ class Models(unittest.TestCase):
             expected = model(ids).logits.detach()[:, 11:]
             prefix = model.coke.prefill(ids[:, :11])
             original = model.config._attn_implementation
-            for index, mode in enumerate((*MODES, "split_overlap", "native")):
-                opts = {"prefetch": True, "retain": mode == "grouped_restore"}
-                if mode == "split_overlap" and index < len(MODES):
-                    opts["storage"] = "streaming"
+            cases = [
+                (mode, {"prefetch": True, "retain": mode == "grouped_restore"})
+                for mode in MODES
+            ]
+            for policy in ("none", "layer", "group_pipeline"):
+                cases.append(
+                    (
+                        "split_overlap",
+                        {"storage": "streaming", "prefetch_policy": policy},
+                    )
+                )
+            cases.append(("native", {}))
+            for mode, opts in cases:
                 with (
-                    self.subTest(model=cls.__name__, mode=mode),
+                    self.subTest(model=cls.__name__, mode=mode, options=opts),
                     model.coke.mode(mode, **opts),
                 ):
                     with model.coke.session(prefix) as step:
@@ -60,6 +69,41 @@ class Models(unittest.TestCase):
                         rtol=0.01,
                     )
                     self.assertEqual(model.config._attn_implementation, original)
+
+    def test_schedules(self):
+        from coke.benchmark import SCHEDULES
+
+        model = coke.attach(
+            LlamaForCausalLM(
+                LlamaConfig(
+                    hidden_size=64,
+                    intermediate_size=128,
+                    num_hidden_layers=2,
+                    num_attention_heads=2,
+                    num_key_value_heads=1,
+                    vocab_size=97,
+                )
+            ).eval(),
+            storage="streaming",
+            prefetch_policy="group_pipeline",
+        )
+        ids = torch.randint(97, (1, 14))
+        rows = coke.benchmark(
+            model,
+            ids[:, :11],
+            ids[:, 11:],
+            schedules=SCHEDULES,
+            group_tokens=[4],
+            warmup=0,
+            repeats=1,
+            decode_tokens=1,
+        )
+        self.assertEqual([row["schedule"] for row in rows], list(SCHEDULES))
+        self.assertEqual(
+            [row["prefetch_policy"] for row in rows],
+            ["none", "layer", "none", "layer", "group_pipeline"],
+        )
+        self.assertEqual(model.coke.config.policy, "group_pipeline")
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_replay(self):
@@ -79,7 +123,7 @@ class Models(unittest.TestCase):
             .eval(),
             storage="streaming",
             group_tokens=4,
-            prefetch=True,
+            prefetch_policy="group_pipeline",
         )
         ids = torch.randint(97, (1, 21), device="cuda")
         prefix = model.coke.prefill(ids[:, :17])

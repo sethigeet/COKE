@@ -69,3 +69,33 @@ prefetch with paged KV and multiple layers.
 Each JSONL file starts with the run metadata. Timing records use `p50_ms` and
 `p95_ms`. The timestamps in `trace_ms` or `eager_trace_ms` come from a separate
 eager diagnostic iteration, including in CUDA Graph runs.
+
+## Layer and group prefetch on pretrained models
+
+The [schedule benchmark](../README.md#compare-transfer-schedules) ran on
+Hinton with FP16 weights, one 31,744-token prefix, 1,024 new tokens and
+4,096-token groups. Each entry is median cached forward time in milliseconds
+over 20 CUDA Graph replays after five warmups. This includes the model forward
+and input copy, excluding initial prefill, offload and graph capture.
+
+| Schedule | [Llama 3.1 8B](raw/pipeline-llama.jsonl) | [Qwen2.5 0.5B Instruct](raw/pipeline-qwen.jsonl) |
+| --- | ---: | ---: |
+| Bulk on demand | 370.11 | 39.93 |
+| Bulk with layer prefetch | 309.27 | 31.15 |
+| Split on demand | 311.16 | 32.34 |
+| Split with layer prefetch | 316.84 | 32.45 |
+| Split with group pipeline | 321.37 | 32.61 |
+
+All split runs overlap transfers within each layer. They use two streaming
+slots totaling 32 MiB on Llama and 4 MiB on Qwen, compared with 124 MiB and
+15.5 MiB for bulk staging. These are staging allocations only. The group
+pipeline used the same staging memory as the other split schedules. It did
+not improve median latency over either split on demand or bulk prefetch
+in this run. The schedules ran in a fixed order, so small differences may
+reflect run-to-run variation. Each schedule passed the native cached
+last-position logit check. Maximum absolute errors across schedules were
+0.01661 on Llama and 0.02442 on Qwen.
+
+In these raw files the legacy boolean `prefetch` records the CLI switch.
+Use `schedule` and `prefetch_policy` for the actual transfer order. Subsequent
+reporting also sets the row's boolean from the effective policy.

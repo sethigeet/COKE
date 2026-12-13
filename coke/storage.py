@@ -57,7 +57,7 @@ class Prefix:
 
 
 class Workspace:
-    """One compute stream owns a workspace. Reuse slots only after their last merge."""
+    """One compute stream owns a workspace. Release each slot after its last KV read."""
 
     def __init__(self, prefix, config):
         self.prefix = prefix
@@ -98,7 +98,9 @@ class Workspace:
         group = self.groups[index]
         source = self.layers[layer][:, group]
         if self.config.storage == "streaming":
-            dest = self.slots[index % len(self.slots)][:, : source.size(1)]
+            # Keep the ring continuous across layers, including odd group counts.
+            position = layer * len(self.groups) + index
+            dest = self.slots[position % len(self.slots)][:, : source.size(1)]
         else:
             dest = self.slots[0][:, group]
         event = None
@@ -125,10 +127,19 @@ class Workspace:
         for i in range(count):
             if (layer, i) not in self.pending:
                 self.enqueue(layer, i)
-        return count
+
+    def release(self, layer, index):
+        """Queue the next use of a streaming slot behind its last attention kernel."""
+        if self.config.storage != "streaming":
+            return
+        advance, group = divmod(index + len(self.slots), len(self.groups))
+        if advance and self.config.policy != "group_pipeline":
+            return
+        if layer + advance < len(self.layers):
+            self.enqueue(layer + advance, group)
 
     def finish(self, layer):
         if self.config.retain:
             self.retained[layer] = self.slots[0].clone()
-        if self.config.prefetch and layer + 1 < len(self.layers):
+        if self.config.policy == "layer" and layer + 1 < len(self.layers):
             self.start(layer + 1)

@@ -40,7 +40,7 @@ prefix = model.coke.prefill(prefix_ids)
 with model.coke.mode("native"):
     baseline = model.coke.forward(suffix_ids, prefix=prefix, logits_to_keep=1).logits
 
-with model.coke.mode("split_overlap", storage="streaming", prefetch=True):
+with model.coke.mode("split_overlap", storage="streaming", prefetch_policy="group_pipeline"):
     with model.coke.session(prefix) as step:
         actual = step(suffix_ids, logits_to_keep=1).logits
         next_logits = step(actual.argmax(-1), logits_to_keep=1).logits
@@ -72,17 +72,55 @@ Training, sliding windows, sharded models and beam search are unsupported.
   Both merge partial results with their log-sum-exp statistics.
 - `storage="full"` shares one layer-sized staging area. `retain=True` keeps
   restored layers on GPU for later steps in that session. Otherwise each
-  decode step reloads the prefix. `prefetch=True` starts the next layer's
-  transfers when the current layer releases its staging area.
+  decode step reloads the prefix.
 - `storage="streaming"` is specific to `split_overlap`. It rotates through
   `staging_buffers` group-sized slots (default two). A slot is reused after
-  its previous merge. Streaming excludes retention.
+  the last attention kernel reading its KV completes. The merge reads only
+  partial attention outputs. Streaming excludes retention.
+- `prefetch_policy="none"` (default) waits for the next layer to request KV.
+  `"layer"` (also available as `prefetch=True`) starts the next layer's copies
+  when the entire staging area is free. Bulk frees it after concatenating KV,
+  before attention. Split frees it after the final merge.
+- `prefetch_policy="group_pipeline"` requires streaming. Each released slot
+  receives the next group in layer order, crossing the layer boundary while
+  the current layer still computes. With two buffers, processing the
+  penultimate group releases the first slot for the following layer.
+  The final layer drains the queue. Each new decode step starts at layer zero.
 
 Prefill builds the whole native GPU cache and packs a snapshot before offload.
 Streaming bounds restore workspace only. It does not reduce prefill peak memory.
 Call `prefix.prepare("split_overlap")` to offload ahead of time. Switching back
 to native or resident moves the snapshot back to GPU. Keep only logits when
 comparing memory, since model outputs include references to cache state.
+
+## Compare transfer schedules
+
+Use the same prefix snapshot and suffix for all schedules. Compare the two
+bulk rows to measure layer prefetch, and the three split rows to isolate
+when next-layer transfers start. All split rows overlap the current layer's
+attention and transfers, including `split_sync`.
+
+| Schedule | Attention | When next-layer transfers start |
+| --- | --- | --- |
+| `bulk_sync` | Full | On demand |
+| `bulk_prefetch` | Full | Before current attention |
+| `split_sync` | Streaming | On demand |
+| `split_prefetch` | Streaming | After current layer's last merge |
+| `split_pipeline` | Streaming | As each slot becomes available |
+
+```bash
+python benchmarks/benchmark_model.py --model meta-llama/Llama-3.1-8B \
+    --prefix-tokens 31744 --suffix-tokens 1024 --group-tokens 4096 \
+    --graph --warmup 5 --repeats 20 --staging-buffers 2 \
+    --schedules bulk_sync bulk_prefetch split_sync split_prefetch split_pipeline
+```
+
+The Python API accepts the same names in `schedules=[...]`. Schedules replace
+`--modes`, `--streaming`, `--prefetch` and `--retain`. For CUDA runs,
+`staging_bytes` counts the allocated KV transfer slots in the diagnostic pass.
+It excludes suffix KV, attention outputs, concatenation and model weights.
+Use `peak_gpu_bytes` for the overall allocation. Each streaming slot holds up
+to one group. Increasing the slot count trades memory for earlier prefetch.
 
 ## Model benchmark
 

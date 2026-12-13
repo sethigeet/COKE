@@ -13,7 +13,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import coke
-from coke.benchmark import MODES
+from coke.benchmark import MODES, SCHEDULES
 
 
 def main():
@@ -23,6 +23,8 @@ def main():
     parser.add_argument("--suffix-tokens", type=int, nargs="+", default=[1, 128])
     parser.add_argument("--group-tokens", type=int, nargs="+", default=[4096])
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
+    parser.add_argument("--schedules", nargs="+", choices=SCHEDULES)
+    parser.add_argument("--staging-buffers", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--decode-tokens", type=int, default=0)

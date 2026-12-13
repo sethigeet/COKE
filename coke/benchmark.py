@@ -18,6 +18,16 @@ MODES = (
 )
 
 
+# Each pair fixes the attention strategy and next-layer transfer policy.
+SCHEDULES = {
+    "bulk_sync": ("bulk_restore", "none"),
+    "bulk_prefetch": ("bulk_restore", "layer"),
+    "split_sync": ("split_overlap", "none"),
+    "split_prefetch": ("split_overlap", "layer"),
+    "split_pipeline": ("split_overlap", "group_pipeline"),
+}
+
+
 def _sync(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -76,6 +86,8 @@ def benchmark(
     repeats=5,
     warmup=2,
     decode_tokens=0,
+    schedules=None,
+    staging_buffers=2,
     streaming=False,
     prefetch=False,
     retain=False,
@@ -88,6 +100,13 @@ def benchmark(
         raise ValueError(
             "Invalid iteration counts or decode requested with fixed suffix graph"
         )
+    if schedules is not None:
+        if not schedules or any(name not in SCHEDULES for name in schedules):
+            raise ValueError("Expected one or more known schedules")
+        if prefetch or streaming or retain or modes != MODES:
+            raise ValueError(
+                "Schedules specify modes, storage and prefetch. Omit conflicting options."
+            )
     device = prefix_ids.device
     adapter = model.coke
     prefix, prefill = _time(device, lambda: adapter.prefill(prefix_ids))
@@ -98,15 +117,24 @@ def benchmark(
             .cpu()
         )
     rows = []
-    for mode in modes:
+    for name in schedules or modes:
+        mode, policy = SCHEDULES[name] if schedules else (name, "none")
         groups = (
             (prefix.length,)
             if mode in ("native", "resident", "bulk_restore")
             else group_tokens
         )
         for group in groups:
-            storage = "streaming" if streaming and mode == "split_overlap" else "full"
-            config = Config(mode, group, storage, prefetch=prefetch, retain=retain)
+            use_slots = (streaming or schedules) and mode == "split_overlap"
+            config = Config(
+                mode,
+                group,
+                "streaming" if use_slots else "full",
+                staging_buffers=staging_buffers,
+                prefetch=prefetch,
+                retain=retain,
+                prefetch_policy=policy,
+            )
             prefix.prepare("resident")
             _, offload = _time(device, lambda mode=mode: prefix.prepare(mode))
             if device.type == "cuda":
@@ -149,15 +177,26 @@ def benchmark(
                     else None
                 )
                 windows = {}
+                staging = 0
                 if device.type == "cuda" and prefix.offloaded:
                     trace = Trace()
                     with active.session(prefix, trace=trace) as diagnostic:
-                        diagnostic(suffix_ids, 1)
+                        cache = diagnostic(suffix_ids, 1).past_key_values
+                        staging = sum(t.nbytes for t in cache.request.workspace.slots)
+                        del cache
                     windows = trace.report()
                     del diagnostic
                 rows.append(
                     dict(
-                        **vars(config),
+                        **(
+                            vars(config)
+                            | {
+                                "prefetch_policy": config.policy,
+                                "prefetch": config.policy != "none",
+                            }
+                        ),
+                        schedule=name if schedules else None,
+                        staging_bytes=staging,
                         prefix_tokens=prefix.length,
                         suffix_tokens=suffix_ids.size(1),
                         graph=graph,
