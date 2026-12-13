@@ -13,123 +13,113 @@ import argparse
 import json
 import math
 import statistics
+import sys
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import flashinfer
 import torch
 
 
-def attention(query, kv, causal, return_lse=False):
-    return flashinfer.single_prefill_with_kv_cache(
-        query, kv[0], kv[1], causal=causal, backend="fa2", return_lse=return_lse
-    )
+# Allow the standalone script to run from an uninstalled checkout.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from coke import PrefixCache, resident
+
+DTYPE = torch.float16
+TOLERANCE = {"atol": 0.001, "rtol": 0.005}
+
+
+class TracedCache(PrefixCache):
+    """Instrument one eager diagnostic iteration outside the timed runs."""
+
+    def __init__(self, host_kv, device_kv, group_tokens):
+        super().__init__(host_kv, device_kv, group_tokens)
+        self._ready = [torch.cuda.Event(enable_timing=True) for _ in self.groups]
+        self.events = {
+            name: torch.cuda.Event(enable_timing=True)
+            for name in ("suffix_start", "suffix_end", "prefix_attention_start", "done")
+        }
+
+    def _suffix_attention(self, query):
+        self.events["suffix_start"].record()
+        state = super()._suffix_attention(query)
+        self.events["suffix_end"].record()
+        return state
+
+    def _merge_group(self, query, group, output, lse):
+        if group == self.groups[0]:
+            self.events["prefix_attention_start"].record()
+        super()._merge_group(query, group, output, lse)
+
+    def trace(self, query):
+        start = torch.cuda.Event(enable_timing=True)
+        start.record()
+        self.split_overlap(query)
+        self.events["done"].record()
+        self.events["done"].synchronize()
+        self.events["first_group_ready"] = self._ready[0]
+        self.events["last_group_ready"] = self._ready[-1]
+        return {name: start.elapsed_time(event) for name, event in self.events.items()}
 
 
 class PrefixBenchmark:
     def __init__(self, args, suffix_tokens):
+        self.args = args
         self.prefix_tokens = args.prefix_tokens
         kv_shape = (2, args.prefix_tokens + suffix_tokens, args.kv_heads, args.head_dim)
-        self.reference = torch.randn(kv_shape, dtype=torch.float16, device="cuda")
+        self.reference = torch.randn(kv_shape, dtype=DTYPE, device="cuda")
         self.device_kv = self.reference.clone()
         self.host_kv = torch.empty(
-            (2, args.prefix_tokens, args.kv_heads, args.head_dim),
-            dtype=torch.float16,
-            pin_memory=True,
+            (2, args.prefix_tokens, args.kv_heads, args.head_dim), dtype=DTYPE, pin_memory=True
         )
         self.query = torch.randn(
-            (suffix_tokens, args.query_heads, args.head_dim),
-            dtype=torch.float16,
-            device="cuda",
+            (suffix_tokens, args.query_heads, args.head_dim), dtype=DTYPE, device="cuda"
         )
         self.compute = torch.cuda.current_stream()
-        self.transfer = torch.cuda.Stream()
-        self.start = torch.cuda.Event(enable_timing=True)
-        self.end = torch.cuda.Event(enable_timing=True)
-        self.offload(args.prefix_tokens)
-        self.end.synchronize()
-        self.expected = attention(self.query, self.reference, causal=True)
+        self.cache = PrefixCache(self.host_kv, self.device_kv)
+        self.cache.offload().synchronize()
+        self.expected = resident(self.query, self.reference)
 
-    def groups(self, group_tokens):
-        return [
-            slice(start, min(start + group_tokens, self.prefix_tokens))
-            for start in range(0, self.prefix_tokens, group_tokens)
-        ]
+    def strategies(self, group_sizes):
+        yield "resident", self.prefix_tokens, partial(resident, self.query, self.device_kv)
+        yield "bulk_restore", self.prefix_tokens, partial(self.cache.bulk_restore, self.query)
+        for size in group_sizes:
+            cache = PrefixCache(self.host_kv, self.device_kv, size)
+            yield "grouped_restore", size, partial(cache.grouped_restore, self.query)
+            yield "split_serial", size, partial(cache.split_serial, self.query)
+            yield "split_overlap", size, partial(cache.split_overlap, self.query)
 
-    def offload(self, group_tokens):
-        self.start.record(self.compute)
-        with torch.cuda.stream(self.transfer):
-            self.transfer.wait_event(self.start)
-            for group in self.groups(group_tokens):
-                for plane in range(2):
-                    self.host_kv[plane, group].copy_(
-                        self.reference[plane, group], non_blocking=True
-                    )
-            self.end.record(self.transfer)
-        self.compute.wait_event(self.end)
-
-    def restore(self, mode, groups, ready, trace=None):
-        self.start.record(self.compute)
+    def verify(self, mode, run, expected):
+        """Clear the device prefix unless resident, then check one run against expected."""
         if mode != "resident":
-            with torch.cuda.stream(self.transfer):
-                self.transfer.wait_event(self.start)
-                for group, event in zip(groups, ready):
-                    for plane in range(2):
-                        self.device_kv[plane, group].copy_(
-                            self.host_kv[plane, group], non_blocking=True
-                        )
-                    event.record(self.transfer)
+            self.device_kv[:, :self.prefix_tokens].zero_()
+        actual = run()
+        torch.testing.assert_close(actual.to(expected.dtype), expected, **TOLERANCE)
+        if mode != "resident" and not torch.equal(self.device_kv, self.reference):
+            raise AssertionError("Restored KV differs from the original tensor")
 
-        if mode in ("resident", "bulk_restore", "grouped_restore"):
-            if mode != "resident":
-                self.compute.wait_event(ready[-1])
-            output = attention(self.query, self.device_kv, causal=True)
-        else:
-            if mode == "split_serial":
-                self.compute.wait_event(ready[-1])
-            if trace:
-                trace["suffix_start"].record(self.compute)
-            output, lse = attention(
-                self.query, self.device_kv[:, self.prefix_tokens :], causal=True, return_lse=True
-            )
-            if trace:
-                trace["suffix_end"].record(self.compute)
-            for index, (group, event) in enumerate(zip(groups, ready)):
-                if mode == "split_overlap":
-                    self.compute.wait_event(event)
-                if trace and index == 0:
-                    trace["prefix_attention_start"].record(self.compute)
-                part, part_lse = attention(
-                    self.query, self.device_kv[:, group], causal=False, return_lse=True
-                )
-                # FlashInfer merges FP32 log-sum-exp state on the attention stream.
-                flashinfer.merge_state_in_place(output, lse, part, part_lse)
-        self.end.record(self.compute)
-        return output
-
-    def measure(self, run, args):
+    def measure(self, run):
+        args = self.args
         for _ in range(args.warmup):
             run()
-        self.end.synchronize()
+        self.compute.synchronize()
 
         if args.graph:
             graph = torch.cuda.CUDAGraph()
-            # Timing events inside capture cannot supply reliable elapsed times.
-            # Use separate events around replay on the graph's launch stream.
             with torch.cuda.graph(graph, stream=self.compute):
                 run()
             run = graph.replay
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-        else:
-            start, end = self.start, self.end
 
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
         times = []
         for _ in range(args.repeats):
-            if args.graph:
-                start.record(self.compute)
+            start.record(self.compute)
             run()
-            if args.graph:
-                end.record(self.compute)
+            end.record(self.compute)
             end.synchronize()
             times.append(start.elapsed_time(end))
         return {
@@ -137,7 +127,8 @@ class PrefixBenchmark:
             "p95_ms": sorted(times)[math.ceil(0.95 * len(times)) - 1],
         }
 
-    def run(self, args):
+    def sweep(self):
+        group_sizes = self.args.group_tokens
         base = {
             "prefix_tokens": self.prefix_tokens,
             "suffix_tokens": self.query.size(0),
@@ -149,44 +140,19 @@ class PrefixBenchmark:
                 **base, "mode": mode, "group_tokens": group_tokens, **measurements,
             }), flush=True)
 
-        for group_tokens in dict.fromkeys([self.prefix_tokens, *args.group_tokens]):
-            timing = self.measure(lambda: self.offload(group_tokens), args)
+        for group_tokens in dict.fromkeys([self.prefix_tokens, *group_sizes]):
+            cache = PrefixCache(self.host_kv, self.device_kv, group_tokens)
+            timing = self.measure(cache.offload)
             if not torch.equal(self.host_kv, self.reference[:, :self.prefix_tokens].cpu()):
                 raise AssertionError("Offloaded prefix differs from the GPU source")
             emit("offload", group_tokens, timing)
 
-        configs = [("resident", self.prefix_tokens), ("bulk_restore", self.prefix_tokens)]
-        configs.extend(
-            (mode, group_tokens)
-            for group_tokens in args.group_tokens
-            for mode in ("grouped_restore", "split_serial", "split_overlap")
-        )
-        for mode, group_tokens in configs:
-            groups = self.groups(group_tokens)
-            ready = [torch.cuda.Event() for _ in groups]
-            if mode != "resident":
-                self.device_kv[:, :self.prefix_tokens].zero_()
-            actual = self.restore(mode, groups, ready)
-            torch.testing.assert_close(actual, self.expected, atol=0.001, rtol=0.005)
-            if mode != "resident" and not torch.equal(self.device_kv, self.reference):
-                raise AssertionError("Restored KV differs from the original tensor")
-            timing = self.measure(lambda: self.restore(mode, groups, ready), args)
-
+        for mode, group_tokens, run in self.strategies(group_sizes):
+            self.verify(mode, run, self.expected)
+            timing = self.measure(run)
             if mode == "split_overlap":
-                trace = {
-                    name: torch.cuda.Event(enable_timing=True)
-                    for name in ("suffix_start", "suffix_end", "prefix_attention_start")
-                }
-                traced_ready = [torch.cuda.Event(enable_timing=True) for _ in groups]
-                self.restore(mode, groups, traced_ready, trace)
-                self.end.synchronize()
-                timing["eager_trace_ms"] = {
-                    name: self.start.elapsed_time(event)
-                    for name, event in {
-                        **trace, "first_group_ready": traced_ready[0],
-                        "last_group_ready": traced_ready[-1], "done": self.end,
-                    }.items()
-                }
+                traced = TracedCache(self.host_kv, self.device_kv, group_tokens)
+                timing["eager_trace_ms"] = traced.trace(self.query)
             emit(mode, group_tokens, timing)
 
 
@@ -211,25 +177,30 @@ def check_causal_reference():
     expected = (scores.masked_fill(~causal_mask, -torch.inf).softmax(-1) @ value)
     expected = expected.transpose(0, 1)
 
-    for mode in ("resident", "bulk_restore", "grouped_restore", "split_serial", "split_overlap"):
-        if mode != "resident":
-            bench.device_kv[:, :args.prefix_tokens].zero_()
-        groups = bench.groups(args.prefix_tokens if mode == "bulk_restore" else 16)
-        actual = bench.restore(mode, groups, [torch.cuda.Event() for _ in groups])
-        torch.testing.assert_close(actual.float(), expected, atol=0.001, rtol=0.005)
+    for mode, _, run in bench.strategies([16]):
+        bench.verify(mode, run, expected)
     print("Explicit FP32 causal GQA reference passed for all modes")
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value}")
+    return number
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prefix-tokens", type=int, default=32768)
-    parser.add_argument("--suffix-tokens", type=int, nargs="+", default=[1, 128, 512])
-    parser.add_argument("--group-tokens", type=int, nargs="+", default=[4096, 8192, 16384])
-    parser.add_argument("--query-heads", type=int, default=32)
-    parser.add_argument("--kv-heads", type=int, default=8)
-    parser.add_argument("--head-dim", type=int, default=128)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--repeats", type=int, default=30)
+    parser.add_argument("--prefix-tokens", type=positive_int, default=32768)
+    parser.add_argument("--suffix-tokens", type=positive_int, nargs="+", default=[1, 128, 512])
+    parser.add_argument(
+        "--group-tokens", type=positive_int, nargs="+", default=[4096, 8192, 16384]
+    )
+    parser.add_argument("--query-heads", type=positive_int, default=32)
+    parser.add_argument("--kv-heads", type=positive_int, default=8)
+    parser.add_argument("--head-dim", type=positive_int, default=128)
+    parser.add_argument("--warmup", type=positive_int, default=5)
+    parser.add_argument("--repeats", type=positive_int, default=30)
     parser.add_argument("--graph", action="store_true", help="Time CUDA Graph replay")
     parser.add_argument("--check", action="store_true", help="Run the FP32 reference check only")
     args = parser.parse_args()
@@ -237,11 +208,6 @@ def main():
         check_causal_reference()
         return
     del args.check
-    if min(args.prefix_tokens, *args.suffix_tokens, *args.group_tokens,
-           args.query_heads, args.kv_heads, args.head_dim, args.repeats) <= 0:
-        parser.error("Token counts, head counts, head dimension and repeats must be positive")
-    if args.warmup < 1:
-        parser.error("At least one warmup is required")
     if args.query_heads % args.kv_heads:
         parser.error("Query heads must be a multiple of KV heads")
     if max(args.group_tokens) > args.prefix_tokens:
@@ -255,7 +221,7 @@ def main():
     }), flush=True)
     with torch.cuda.stream(torch.cuda.Stream()):
         for suffix_tokens in args.suffix_tokens:
-            PrefixBenchmark(args, suffix_tokens).run(args)
+            PrefixBenchmark(args, suffix_tokens).sweep()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coke-kv"
+version = "0.1.0"
+description = "Grouped KV prefix transfers and overlapped prefill attention"
+requires-python = ">=3.10"
+dependencies = ["torch", "flashinfer-python"]
+
+[tool.setuptools]
+packages = ["coke"]
