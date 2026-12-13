@@ -7,7 +7,11 @@ name = "coke-kv"
 version = "0.1.0"
 description = "Grouped KV prefix transfers and overlapped prefill attention"
 requires-python = ">=3.10"
-dependencies = ["torch", "flashinfer-python"]
+dependencies = ["torch"]
 
 [tool.setuptools]
 packages = ["coke"]
+
+[project.optional-dependencies]
+models = ["transformers==5.9.0"]
+cuda = ["flashinfer-python==0.6.11.post2"]

@@ -1,16 +1,147 @@
-# COKE KV prefix transfers
+# COKE prefix KV inference
 
-COKE copies a single layer's KV prefix between pinned CPU memory and a CUDA
-buffer. Its prefill methods use FlashInfer to attend to one request. The
-[benchmark](benchmarks/benchmark_prefix_offload.py) calls the same
-[library methods](coke/prefix.py) and adds timing, tracing and correctness
-checks. [Results and methodology](results/RESULTS.md)
+COKE lets you compare a model's own cached attention with GPU-resident
+FlashInfer attention and four CPU prefix restore strategies on the same tokens.
+It also provides a PyTorch functional API and a single-layer CUDA microbenchmark.
 
-## Use the library
+## Install
 
-Install from the project root with `python -m pip install .` in a CUDA-enabled
-Python environment. The package imports as `coke`. For the tested dependency
-versions, install [requirements.txt](requirements.txt) first.
+Use Python 3.12 and a CUDA-capable PyTorch build on Linux. For the archived
+CUDA environment, install the pinned dependencies before installing the adapter.
+
+```bash
+python -m pip install -r requirements.txt
+python -m pip install '.[models,cuda]'
+python -m unittest discover -s tests
+```
+
+For CPU correctness tests, install `.[models]` alone. The CPU reference uses
+FP32 scores and emulates staging without asynchronous transfers. FlashInfer is
+imported only when executing CUDA attention. The adapter targets Transformers
+5.9.0 and the CUDA tests use FP16.
+
+## Compare the same model with and without offloading
+
+```python
+import torch
+from transformers import AutoModelForCausalLM
+import coke
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen2.5-0.5B-Instruct", dtype=torch.float16, attn_implementation="sdpa"
+).cuda().eval()
+coke.attach(model, group_tokens=512)
+
+# Substitute one unpadded tokenized prompt here.
+ids = torch.randint(model.config.vocab_size, (1, 1090), device="cuda")
+prefix_ids, suffix_ids = ids[:, :1025], ids[:, 1025:]
+prefix = model.coke.prefill(prefix_ids)
+
+with model.coke.mode("native"):
+    baseline = model.coke.forward(suffix_ids, prefix=prefix, logits_to_keep=1).logits
+
+with model.coke.mode("split_overlap", storage="streaming", prefetch=True):
+    with model.coke.session(prefix) as step:
+        actual = step(suffix_ids, logits_to_keep=1).logits
+        next_logits = step(actual.argmax(-1), logits_to_keep=1).logits
+
+torch.testing.assert_close(actual, baseline, atol=0.1, rtol=0.02)
+```
+
+Each `forward` starts from the original prefix. A `session` appends successive
+suffix chunks and decode tokens. Pass only new tokens to each step. The model
+computes positions from the logical cache length. The adapter receives K after
+rotary position encoding. Calling the original model outside the session still
+uses its original attention backend. Use one session at a time per model on one
+compute stream, with the model's CUDA device current. Backend selection is
+model-wide. Use `step` inside its context only. The custom cache is internal to
+the adapter and isn't a general-purpose cache for `generate()`.
+
+The adapter accepts Llama and Qwen2 causal LMs with full causal attention,
+batch size one, MHA or GQA, and uniform layer shapes on one device. Use eval
+mode, no padding or custom masks, and sequences within the model context limit.
+Training, sliding windows, sharded models and beam search are unsupported.
+
+### Cache policies
+
+- `native` starts a fresh Transformers DynamicCache from the prefix.
+- `resident` uses FlashInfer with the prefix on GPU.
+- `bulk_restore` and `grouped_restore` finish the copies before full attention.
+- `split_serial` finishes the copies before computing separate suffix and prefix
+  attention. `split_overlap` starts suffix attention while groups arrive.
+  Both merge partial results with their log-sum-exp statistics.
+- `storage="full"` shares one layer-sized staging area. `retain=True` keeps
+  restored layers on GPU for later steps in that session. Otherwise each
+  decode step reloads the prefix. `prefetch=True` starts the next layer's
+  transfers when the current layer releases its staging area.
+- `storage="streaming"` is specific to `split_overlap`. It rotates through
+  `staging_buffers` group-sized slots (default two). A slot is reused after
+  its previous merge. Streaming excludes retention.
+
+Prefill builds the whole native GPU cache and packs a snapshot before offload.
+Streaming bounds restore workspace only. It does not reduce prefill peak memory.
+Call `prefix.prepare("split_overlap")` to offload ahead of time. Switching back
+to native or resident moves the snapshot back to GPU. Keep only logits when
+comparing memory, since model outputs include references to cache state.
+
+## Model benchmark
+
+```bash
+python benchmarks/benchmark_model.py --model Qwen/Qwen2.5-0.5B-Instruct \
+    --prefix-tokens 1025 --suffix-tokens 1 65 --group-tokens 512 \
+    --streaming --prefetch --decode-tokens 3 > model.jsonl
+```
+
+Use `--modes native resident split_overlap` to select modes. Replace
+`--decode-tokens 3` with `--graph` for fixed-shape CUDA Graph replay.
+The equivalent Python API returns a list of records.
+
+```python
+rows = coke.benchmark(model, prefix_ids, suffix_ids, group_tokens=[256, 512],
+                      streaming=True, prefetch=True, decode_tokens=3)
+```
+
+The CLI writes metadata followed by one JSON record per configuration.
+Each run checks final-position logits against native cached inference before
+timing. Latencies are synchronized wall times. Prefill includes snapshot packing.
+Offload includes pinned allocation. Cached forward and greedy first-token
+latency exclude prefill and offload. Eager timings include session setup and
+backend selection. Graph timings include the input copy and replay, excluding
+capture. Peak GPU allocation covers model and cache during the configuration,
+including warmup and graph setup. Pinned bytes count the prefix alone.
+Copy and overlap windows are CUDA event intervals from a separate eager pass,
+even for graph rows. They can include launch gaps and do not measure hardware
+utilization. The [single-layer results](results/RESULTS.md) isolate kernel costs.
+
+For direct graph use, call `replay = coke.capture(model.coke, prefix, suffix_ids)`
+inside the chosen mode. `replay(new_ids)` returns last-position logits for the
+fixed prefix and input shape. Clone the result to keep it across replays.
+Keep model weights unchanged until the graph is discarded.
+
+## Custom PyTorch decoders
+
+Build a `coke.Prefix` from one contiguous tensor per layer, each shaped
+`[2, prefix_tokens, kv_heads, head_dim]` with K first. Create one request per
+continuation. Pass the same request through all layers in order on every step.
+
+```python
+from coke.functional import scaled_dot_product_attention
+
+request = coke.Request(coke.Prefix(layers), coke.Config(group_tokens=4096))
+with torch.inference_mode():
+    out = scaled_dot_product_attention(
+        q, k, v, cache=request, layer_idx=0, is_causal=True, enable_gqa=True
+    )
+```
+
+Q, K and V are new tokens only in `[1, heads, tokens, head_dim]` after position
+encoding. With `cache=None` the function delegates directly to PyTorch SDPA.
+The caller then handles KV concatenation and causal alignment. Register new
+strategies with `@coke.register_strategy("name")` on a function accepting
+`(query, suffix_kv, workspace, layer_idx, scale)` and returning token-major
+attention output. See [functional.py](coke/functional.py).
+
+## Single-layer CUDA API
 
 This example uses the same FP16 layout as the experiments. In a model, supply
 the layer's actual KV and suffix queries in place of the random tensors.
