@@ -59,3 +59,7 @@ For custom shapes, invoke
 `--help` in the same hinton Rex session. The archived measurements live under
 [results/raw](results/raw). The runner writes new measurements to the output
 directory you specify.
+
+# Committing
+
+Use conventional commits format for commit messages.
